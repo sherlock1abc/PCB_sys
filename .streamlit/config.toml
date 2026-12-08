@@ -1,0 +1,14 @@
+[theme]
+# 深色主题：让表格、下拉框、滑块等原生组件跟随整体配色
+base = "dark"
+primaryColor = "#2f81f7"
+backgroundColor = "#0d1117"
+secondaryBackgroundColor = "#161b22"
+textColor = "#e6edf3"
+font = "sans serif"
+
+[server]
+maxUploadSize = 200
+
+[browser]
+gatherUsageStats = false
