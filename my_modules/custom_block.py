@@ -275,4 +275,133 @@ class C3k2_InceptionDWDynamic(nn.Module):
 
         # 残差连接
         return out + x if self.add else out
-  
+
+# ===========================================================================
+# 以下类为 F1P2-pre02.pt / E2_1109.pt 等训练权重所必需，
+# 原文件缺失会导致加载报错：has no attribute 'CASABFuse'。
+# 结构由对应 .pt 权重中的 state_dict 反推得出，需与训练时定义严格一致。
+# ===========================================================================
+
+
+class SeparableConvBNReLU(nn.Sequential):
+    """深度可分离卷积：DW conv -> BN -> PW conv -> BN -> SiLU"""
+
+    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1,
+                 dilation=1, norm_layer=nn.BatchNorm2d):
+        super(SeparableConvBNReLU, self).__init__(
+            nn.Conv2d(in_channels, in_channels, kernel_size, stride=stride,
+                      dilation=dilation,
+                      padding=((stride - 1) + dilation * (kernel_size - 1)) // 2,
+                      groups=in_channels, bias=False),
+            norm_layer(in_channels),
+            nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False),
+            norm_layer(out_channels),
+            nn.SiLU(),
+        )
+
+
+class ChannelMask(nn.Module):
+    """并联均值池化 + 最大值池化的 SE 注意力（返回掩码，非加权特征）"""
+
+    def __init__(self, channels, reduction=16):
+        super(ChannelMask, self).__init__()
+        mid = max(channels // reduction, 8)
+        self.mlp = nn.Sequential(
+            nn.Linear(channels, mid, bias=False),
+            nn.SiLU(),
+            nn.Linear(mid, channels, bias=False),
+        )
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x):
+        b, c, _, _ = x.shape
+        avg = self.mlp(x.mean(dim=(2, 3)))
+        mx = self.mlp(x.amax(dim=(2, 3)).view(b, c))
+        return self.sigmoid(avg + mx).view(b, c, 1, 1)
+
+
+class SpatialMask(nn.Module):
+    """通道维度上做均值/最大值统计 -> 2 通道图 -> 卷积 -> 返回空间掩码"""
+
+    def __init__(self, kernel_size=7):
+        super(SpatialMask, self).__init__()
+        self.conv = nn.Conv2d(2, 1, kernel_size, padding=kernel_size // 2, bias=False)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x):
+        avg = x.mean(dim=1, keepdim=True)
+        mx = x.amax(dim=1, keepdim=True)
+        return self.sigmoid(self.conv(torch.cat([avg, mx], dim=1)))
+
+
+def _align_block(in_ch, out_ch, stride, kernel=3):
+    """把任意分辨率/通道数的特征对齐到统一尺度"""
+    if stride == 1:
+        return nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, 1, bias=False),
+            nn.BatchNorm2d(out_ch),
+            nn.SiLU(),
+        )
+    return nn.Sequential(
+        nn.Conv2d(in_ch, in_ch, kernel, stride=stride, padding=kernel // 2,
+                  groups=in_ch, bias=False),
+        nn.BatchNorm2d(in_ch),
+        nn.Conv2d(in_ch, out_ch, 1, bias=False),
+        nn.BatchNorm2d(out_ch),
+        nn.SiLU(),
+    )
+
+
+class CASABFuse(nn.Module):
+    """多尺度特征融合块（可学习软加权 + 注意力门控）
+
+    由 F1P2-pre02.pt 的 layer 10 反推，参数名与权重严格对应：
+      f = [4, 6, 8, 9]   四路输入（第 9 路为 SPPF 输出）
+      scale_w : [4]      分支权重，softmax 归一化
+      alpha   : 标量     输出缩放系数
+      align1..4          对齐到 (256, H, W)
+    """
+
+    def __init__(self, c1=(), c2=256, use_cross=False):
+        super(CASABFuse, self).__init__()
+        chs = list(c1) if isinstance(c1, (list, tuple)) else [c1]
+        self.use_cross = use_cross
+
+        self.scale_w = nn.Parameter(torch.zeros(len(chs)))
+        self.alpha = nn.Parameter(torch.ones(1) * 1.0)
+
+        self.align1 = _align_block(chs[0], c2, stride=2)
+        self.align2 = _align_block(chs[1], c2, stride=2)
+        self.align3 = _align_block(chs[2], c2, stride=1)
+        self.align4 = _align_block(chs[3], c2, stride=1)
+
+        self.channel_mask = ChannelMask(c2, 16)
+        self.spatial_mask = SpatialMask(7)
+
+        self.gate = nn.Sequential(
+            nn.Conv2d(c2 + 1, c2, 1, bias=True),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x):
+        if not isinstance(x, (list, tuple)):
+            return x
+        feats = list(x)
+        target = feats[-1].shape[2:]
+        aligned = []
+        for feat, layer in zip(feats, [self.align1, self.align2, self.align3, self.align4]):
+            a = layer(feat)
+            if a.shape[2:] != target:
+                a = nn.functional.interpolate(a, size=target, mode='nearest')
+            aligned.append(a)
+
+        w = torch.softmax(self.scale_w, dim=0).view(1, -1, 1, 1, 1)
+        stacked = torch.stack(aligned, dim=1)
+        fused = (stacked * w).sum(dim=1)
+
+        fused = fused * self.channel_mask(fused)
+        smask = self.spatial_mask(fused)
+        g = self.gate(torch.cat([fused, smask], dim=1))
+        out = g * fused + (1 - g) * fused
+
+        return out * self.alpha
